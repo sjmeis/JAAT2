@@ -65,7 +65,7 @@ Input Text
    │  └── Deconstructs text into clauses
    ▼
 [2] Clause Classification + Optional Rewriting
-   │  └── Discards non-target candidates and optionally rewrites positive candidates into canonical form
+   │  └── Discards non-target candidates and optionally normalizes positive candidates into canonical form
    ▼
 [3] Hybrid Retrieval (BM25 + Embeddings)
    │  └── Reciprocal Rank Fusion (RRF) over Top-K candidate pool
@@ -115,6 +115,43 @@ custom_tax = Taxonomy(
 
 matcher.register_taxonomy(custom_tax)
 ```
+
+## Skill Normalization Pipeline
+
+By default, `Match` runs an optional multi-stage skill normalization pipeline on candidate skill statements. `JAAT2` retains both the original extracted clause and its normalized atomic skills.
+
+The pipeline executes in three stages:
+1. **Binary Router (`joblib` Logistic Regression):** Filters candidate clauses using TF-IDF and structural features to identify compound statements.
+2. **Compound Skill Splitter:** Decomposes compound statements into atomic skill clauses.
+3. **Canonical Normalizer:** Rewrites atomic clauses into canonical skill statements.
+
+### Usage
+
+The pipeline is enabled by default (`rewrite=True`). You can disable it globally at initialization, override it per call, or customize its settings via `SkillPipelineConfig`:
+
+```python
+from jaat2.match import Match
+from jaat2.skill_pipeline import SkillPipelineConfig
+
+matcher = Match()
+
+# Disable globally
+matcher_fast = Match(rewrite=False)
+
+# Overwrite per call
+results = matcher.match_taxonomies_batch(
+    texts,
+    taxonomy_names=["tasks", "skills", "ai"],
+    rewrite=False
+)
+
+# Customize normalization
+config = SkillPipelineConfig(
+    skill_splitting_enabled=True,
+    router_threshold=0.30,
+    ...
+)
+matcher_custom = Match(rewrite=True, skill_pipeline_config=config)
 
 ## License
 `jaat2` is licensed under an Apache-2.0 license. NOTE: as this new and improved version is still in beta, some of the default underlying models are still private on Hugging Face. If you want to test out the beta, let us know and we can provide an access key! Thanks for stopping by.
