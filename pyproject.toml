@@ -33,7 +33,10 @@ dependencies = [
     "wtpsplit",
     "rank-bm25",
     "pyarrow",
-    "fastparquet"
+    "fastparquet",
+    "ctranslate2",
+    "joblib",
+    "scikit-learn"
 ]
 
 [tool.setuptools]

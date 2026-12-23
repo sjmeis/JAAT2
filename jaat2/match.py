@@ -23,10 +23,11 @@ import queue
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from sentence_transformers import SentenceTransformer, CrossEncoder
 
-from .base import get_device_settings, get_sentence_splitter, get_optimal_attn_implementation, BatchedClauseRewriter, filter_valid_sentence
+from .base import get_device_settings, get_sentence_splitter, get_optimal_attn_implementation, filter_valid_sentence
 from .config import MODEL_CACHE, logger, GLOBAL_SETTINGS
 from .utils import progress_bar
 from .taxonomy import Taxonomy, load_default_taxonomy
+from .skill_pipeline import SkillPipeline, SkillPipelineConfig
 
 def get_shared_model(model_name: str, device: str, token: Optional[str] = None) -> SentenceTransformer:
     torch_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float16
@@ -93,7 +94,6 @@ class Match:
         cross_encoder_model: str = "cross-encoder/ettin-reranker-150m-v1",
         classification_model: str = "sjmeis/skill-classifier-small-v3.5",
         nli_model: Optional[str] = "cross-encoder/nli-deberta-v3-xsmall",
-        rewriter_model: str = "sjmeis/skill-rewriter-v1",
         hf_token: Optional[str] = None,
         default_taxonomies: Optional[List[str]] = ("tasks", "skills", "ai", "title"),
         query_prefix: str = "",
@@ -103,7 +103,7 @@ class Match:
         cross_temp: float = 1.0,
         cross_shift: float = 5.0,
         rewrite: bool = True,
-        rewrite_min_sim: float = 0.75
+        skill_pipeline_config: Optional[SkillPipelineConfig] = None
     ) -> None:
         logger.info("Initializing Match pipeline...")
         self.device, self.batch_size = get_device_settings()
@@ -159,16 +159,14 @@ class Match:
 
         # Rewriting Model
         self.rewrite = rewrite
-        self.rewriter_model_name = rewriter_model
-        self.rewrite_min_sim = rewrite_min_sim
-        self.rewriter: Optional[BatchedClauseRewriter] = None
+        self.skill_pipeline_config = skill_pipeline_config or SkillPipelineConfig()
+        self.skill_pipeline: Optional[SkillPipeline] = None
 
-        if self.rewrite and self.rewriter_model_name:
-            logger.info(f"Loading rewriter: {self.rewriter_model_name} on {self.device}...")
-            self.rewriter = BatchedClauseRewriter(
-                self.rewriter_model_name,
+        if self.rewrite and self.skill_pipeline_config.skill_normalization_enabled:
+            self.skill_pipeline = SkillPipeline(
+                config=self.skill_pipeline_config,
                 device=self.device,
-                hf_token=self.hf_token
+                hf_token=self.hf_token,
             )
 
         logger.info("Match initialized successfully.")
@@ -203,51 +201,51 @@ class Match:
         from .base import clean_text
         return [clean_text(t) for t in texts]
 
-    def _run_gpu_stages(
+    def _score_and_verify_from_embeddings(
         self,
-        cleaned_texts: List[str],
+        unique_queries: List[str],
+        query_embeddings: torch.Tensor,
+        all_data: List[Tuple[int, str]],
+        inverse_map: np.ndarray,
         taxonomy_name: str,
         top_k: Optional[int] = None,
-        verify_nli: bool = False,
-        already_cleaned: bool = True
+        verify_nli: bool = False
     ) -> List[Dict[str, Any]]:
-        """Stage 2 (GPU): Segmentation, candidate classification, hybrid RRF, reranking, and NLI."""
+        """Runs coarse retrieval (from pre-encoded query embeddings), RRF, CE rerank, cutoff, and optional NLI."""
+        if taxonomy_name not in self._taxonomies:
+            raise KeyError(
+                f"Taxonomy '{taxonomy_name}' is not registered. Registered: {list(self._taxonomies.keys())}"
+            )
+
         tax = self._taxonomies[taxonomy_name]
-
-        logger.info("Extracting candidates...")
-        all_data = self.get_candidates_batch(cleaned_texts, already_cleaned=already_cleaned)
-        if not all_data:
-            return []
-
-        raw_query_texts = [d[1] for d in all_data]
-        unique_queries, inverse_map = np.unique(raw_query_texts, return_inverse=True)
         U = len(unique_queries)
-
         use_cuda = "cuda" in str(self.device)
-        autocast_dtype = torch.bfloat16 if (use_cuda and torch.cuda.is_bf16_supported()) else torch.float16
+        autocast_dtype = (
+            torch.bfloat16
+            if (use_cuda and torch.cuda.is_bf16_supported())
+            else torch.float16
+        )
 
-        # Embedding coarse search
-        logger.info("Running coarse retrieval...")
-        prefixed_unique = [f"{self.query_prefix}{q}" for q in unique_queries]
-
+        # Coarse retrieval
+        logger.info(f"[{taxonomy_name}] Running coarse retrieval...")
         with torch.inference_mode():
-            q_embed = self.embedding_model.encode(
-                prefixed_unique,
-                convert_to_tensor=True,
-                batch_size=512,
-                show_progress_bar=GLOBAL_SETTINGS.get("show_progress", False)
-            ).to(self.device, dtype=autocast_dtype)
-            q_embed = F.normalize(q_embed, p=2, dim=1)
-
+            q_embed = query_embeddings.to(self.device, dtype=autocast_dtype)
             k_pool = min(self.initial_top_n * 2, tax.embeddings.shape[0])
-            with torch.autocast(device_type="cuda" if use_cuda else "cpu", dtype=autocast_dtype, enabled=use_cuda):
-                sim_matrix = torch.mm(q_embed, tax.embeddings_T)
-                dense_top_scores, dense_top_indices_gpu = torch.topk(sim_matrix, k=k_pool, dim=1)
-            del q_embed, sim_matrix
 
-            confident_mask = (dense_top_scores[:, 0] >= 0.85)
+            with torch.autocast(
+                device_type="cuda" if use_cuda else "cpu",
+                dtype=autocast_dtype,
+                enabled=use_cuda,
+            ):
+                sim_matrix = torch.mm(q_embed, tax.embeddings_T)
+                dense_top_scores, dense_top_indices_gpu = torch.topk(
+                    sim_matrix, k=k_pool, dim=1
+                )
+            del sim_matrix
+
+            confident_mask = dense_top_scores[:, 0] >= 0.85
             uncertain_indices = torch.where(~confident_mask)[0].cpu().tolist()
-            fused_cand_gpu = dense_top_indices_gpu[:, :self.initial_top_n].clone()
+            fused_cand_gpu = dense_top_indices_gpu[:, : self.initial_top_n].clone()
 
             if uncertain_indices:
                 uncertain_texts = [unique_queries[i] for i in uncertain_indices]
@@ -259,23 +257,31 @@ class Match:
                 combined_cands = torch.cat([sub_dense, bm25_top_indices_gpu], dim=1)
                 ranks = torch.arange(1, k_pool + 1, device=self.device, dtype=torch.float32)
                 rrf_weights = 1.0 / (60.0 + ranks)
-                combined_weights = torch.cat([rrf_weights, rrf_weights]).unsqueeze(0).expand(sub_M, -1)
+                combined_weights = (
+                    torch.cat([rrf_weights, rrf_weights]).unsqueeze(0).expand(sub_M, -1)
+                )
 
-                fused_scores = torch.zeros((sub_M, len(tax.codes_arr)), device=self.device, dtype=torch.float32)
+                fused_scores = torch.zeros(
+                    (sub_M, len(tax.codes_arr)), device=self.device, dtype=torch.float32
+                )
                 fused_scores.scatter_add_(1, combined_cands, combined_weights)
                 _, sub_fused = torch.topk(fused_scores, k=self.initial_top_n, dim=1)
 
                 fused_cand_gpu[uncertain_indices] = sub_fused
                 del fused_scores, bm25_top_indices_gpu, combined_cands, combined_weights
 
-            dense_top_scores_cpu = dense_top_scores[:, :self.initial_top_n].to(torch.float32).cpu().numpy()
-            dense_top_indices_cpu = dense_top_indices_gpu[:, :self.initial_top_n].cpu().numpy()
+            dense_top_scores_cpu = (
+                dense_top_scores[:, : self.initial_top_n].to(torch.float32).cpu().numpy()
+            )
+            dense_top_indices_cpu = (
+                dense_top_indices_gpu[:, : self.initial_top_n].cpu().numpy()
+            )
             del dense_top_scores, dense_top_indices_gpu
 
         fused_cand_unique = fused_cand_gpu.cpu().numpy()
         del fused_cand_gpu
 
-        # Prune low-confidence dense matches to save CE runtime, keep MIN (10)
+        # Prune low-confidence dense matches to save CE runtime
         K = self.initial_top_n
         MIN_KEEP_TOP_N = min(10, K)
         DENSE_SCORE_FLOOR = 0.40
@@ -284,8 +290,7 @@ class Match:
         surviving_coords: List[Tuple[int, int]] = []
 
         for u_i in range(U):
-            q_text = unique_queries[u_i]
-            conditioned_q = condition_query(q_text)
+            conditioned_q = condition_query(unique_queries[u_i])
             for rank_pos in range(K):
                 c_idx = fused_cand_unique[u_i, rank_pos]
                 dense_matches = np.where(dense_top_indices_cpu[u_i] == c_idx)[0]
@@ -300,38 +305,40 @@ class Match:
                     surviving_coords.append((u_i, rank_pos))
 
         # Cross-Encoder Rerank
-        logger.info("Re-ranking...")
+        logger.info(f"[{taxonomy_name}] Re-ranking {len(ce_pairs)} pairs...")
         raw_ce_preds = cross_encoder_predict(
             self.cross_encoder,
             ce_pairs,
             batch_size=512,
-            show_progress_bar=GLOBAL_SETTINGS.get("show_progress", True)
+            show_progress_bar=GLOBAL_SETTINGS.get("show_progress", True),
         )
         raw_arr = np.asarray(raw_ce_preds, dtype=np.float32)
 
-        is_already_prob = isinstance(getattr(self.cross_encoder, "activation_fn", None), torch.nn.Sigmoid)
-
+        is_already_prob = isinstance(
+            getattr(self.cross_encoder, "activation_fn", None), torch.nn.Sigmoid
+        )
         if is_already_prob:
             if abs(self.cross_temp - 1.0) > 1e-3 or abs(self.cross_shift) > 1e-3:
                 eps = 1e-7
                 clipped = np.clip(raw_arr, eps, 1.0 - eps)
                 logits = np.log(clipped / (1.0 - clipped))
-                scaled_scores = 1.0 / (1.0 + np.exp(-(logits - self.cross_shift) / max(self.cross_temp, 1e-3)))
+                scaled_scores = 1.0 / (
+                    1.0 + np.exp(-(logits - self.cross_shift) / max(self.cross_temp, 1e-3))
+                )
             else:
                 scaled_scores = raw_arr
         else:
-            scaled_scores = 1.0 / (1.0 + np.exp(-(raw_arr - self.cross_shift) / max(self.cross_temp, 1e-3)))
+            scaled_scores = 1.0 / (
+                1.0 + np.exp(-(raw_arr - self.cross_shift) / max(self.cross_temp, 1e-3))
+            )
 
         unique_query_cand_scores = np.zeros((U, K), dtype=np.float32)
         for (u_i, rank_pos), score in zip(surviving_coords, scaled_scores):
             unique_query_cand_scores[u_i, rank_pos] = score
 
-        # Apply Cutoff
-        M = len(all_data)
-        doc_indices = [d[0] for d in all_data]
-
-        selected_records = []
-        for i in range(M):
+        # Apply cutoff
+        selected_records: List[Dict[str, Any]] = []
+        for i, (d_idx, q_sent) in enumerate(all_data):
             u_idx = inverse_map[i]
             scores_row = unique_query_cand_scores[u_idx]
             cands_row = fused_cand_unique[u_idx]
@@ -340,7 +347,11 @@ class Match:
             sorted_scores = scores_row[sort_order]
             sorted_cands = cands_row[sort_order]
 
-            cutoff = min(top_k, K) if top_k is not None else self._find_adaptive_elbow(sorted_scores.tolist())
+            cutoff = (
+                min(top_k, K)
+                if top_k is not None
+                else self._find_adaptive_elbow(sorted_scores.tolist())
+            )
 
             for rank_idx in range(cutoff):
                 sc = sorted_scores[rank_idx]
@@ -348,29 +359,83 @@ class Match:
                     break
 
                 c_idx = sorted_cands[rank_idx]
-                selected_records.append({
-                    "orig_doc_idx": doc_indices[i],
-                    "query_sent": raw_query_texts[i],
-                    "tax_idx": c_idx,
-                    "code": tax.codes_arr[c_idx],
-                    "text": tax.texts_arr[c_idx],
-                    "score": float(sc),
-                    "nli_data": None
-                })
+                selected_records.append(
+                    {
+                        "orig_doc_idx": d_idx,
+                        "query_sent": q_sent,
+                        "tax_idx": c_idx,
+                        "code": tax.codes_arr[c_idx],
+                        "text": tax.texts_arr[c_idx],
+                        "score": float(sc),
+                        "nli_data": None,
+                    }
+                )
 
-        # Optional NLI Verification
+        # Optional NLI verification
         if verify_nli and self.nli_model and selected_records:
             nli_scores = self._score_nli_entailment(
                 selected_records,
                 tax=tax,
                 batch_size=1024,
                 min_entail_prob=0.40,
-                max_contradiction_prob=0.20
+                max_contradiction_prob=0.20,
             )
             for r, n_data in zip(selected_records, nli_scores):
                 r["nli_data"] = n_data
 
         return selected_records
+
+    def _run_gpu_stages(
+        self,
+        cleaned_texts: List[str],
+        taxonomy_name: str,
+        top_k: Optional[int] = None,
+        verify_nli: bool = False,
+        already_cleaned: bool = True,
+        rewrite: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        """Stage 2 (GPU): Segmentation, candidate classification, hybrid RRF, reranking, and NLI."""
+        logger.info("Extracting candidates...")
+        all_data = self.get_candidates_batch(
+            cleaned_texts,
+            already_cleaned=already_cleaned,
+            rewrite=rewrite
+        )
+        if not all_data:
+            return []
+
+        raw_query_texts = [d[1] for d in all_data]
+        unique_queries, inverse_map = np.unique(raw_query_texts, return_inverse=True)
+        unique_queries_list = unique_queries.tolist()
+
+        query_embeddings = self._encode_queries(unique_queries_list)
+        return self._score_and_verify_from_embeddings(
+            unique_queries=unique_queries_list,
+            query_embeddings=query_embeddings,
+            all_data=all_data,
+            inverse_map=inverse_map,
+            taxonomy_name=taxonomy_name,
+            top_k=top_k,
+            verify_nli=verify_nli,
+        )
+
+    def _encode_queries(self, unique_queries: List[str]) -> torch.Tensor:
+        """Encodes and L2-normalizes unique candidate queries once."""
+        use_cuda = "cuda" in str(self.device)
+        autocast_dtype = (
+            torch.bfloat16
+            if (use_cuda and torch.cuda.is_bf16_supported())
+            else torch.float16
+        )
+        prefixed_unique = [f"{self.query_prefix}{q}" for q in unique_queries]
+        with torch.inference_mode():
+            q_embed = self.embedding_model.encode(
+                prefixed_unique,
+                convert_to_tensor=True,
+                batch_size=512,
+                show_progress_bar=GLOBAL_SETTINGS.get("show_progress", False),
+            ).to(self.device, dtype=autocast_dtype)
+            return F.normalize(q_embed, p=2, dim=1)
 
     def _postprocess_chunk_cpu(
         self,
@@ -516,23 +581,24 @@ class Match:
         if not filtered or not use_rewrite:
             return filtered
 
-        if self.rewriter is None and getattr(self, "rewriter_model_name", None):
-            self.rewriter = BatchedClauseRewriter(
-                self.rewriter_model_name,
+        if self.skill_pipeline is None:
+            self.skill_pipeline = SkillPipeline(
+                config=self.skill_pipeline_config,
                 device=self.device,
-                hf_token=self.hf_token
+                hf_token=self.hf_token,
             )
-        if self.rewriter is None:
-            return filtered
 
         unique_filtered = list(dict.fromkeys(sent for _, sent in filtered))
-        rewritten_list = self.rewriter.rewrite_batch(
+        pipeline_results = self.skill_pipeline.process_batch(
             unique_filtered,
-            batch_size=max(64, self.batch_size // 4)
+            show_progress=GLOBAL_SETTINGS.get("show_progress", False),
         )
-        raw_to_rew = dict(zip(unique_filtered, rewritten_list))
+        raw_to_norms = {
+            orig: res.normalized_skills
+            for orig, res in zip(unique_filtered, pipeline_results)
+        }
 
-        # Keep both original and rewritten
+        # Keep both original statement and all distinct normalized atomic skills per doc
         expanded: List[Tuple[int, str]] = []
         seen_per_doc = set()
         for doc_idx, orig_sent in filtered:
@@ -541,18 +607,19 @@ class Match:
                 seen_per_doc.add(orig_key)
                 expanded.append((doc_idx, orig_sent))
 
-            rew_sent = filter_valid_sentence(raw_to_rew.get(orig_sent, ""), min_words=2, max_words=48)
-            if rew_sent:
-                rew_key = (doc_idx, rew_sent.lower())
-                if rew_key not in seen_per_doc:
-                    seen_per_doc.add(rew_key)
-                    expanded.append((doc_idx, rew_sent))
+            for norm_sent in raw_to_norms.get(orig_sent, []):
+                valid = filter_valid_sentence(norm_sent, min_words=2, max_words=48)
+                if valid:
+                    norm_key = (doc_idx, valid.lower())
+                    if norm_key not in seen_per_doc:
+                        seen_per_doc.add(norm_key)
+                        expanded.append((doc_idx, valid))
 
         return expanded
 
     def _score_nli_entailment(
         self,
-        pairs: List[Tuple[str, str]],
+        pairs: List[Dict[str, Any]],
         tax: Taxonomy,
         batch_size: int = 1024,
         min_nli_margin: float = 0.05,
@@ -809,6 +876,66 @@ class Match:
             t_gpu.join(timeout=2.0)
             if errors:
                 raise errors[0]
+
+    def match_taxonomies_batch(
+        self,
+        texts: List[str],
+        taxonomy_names: List[str] = ("tasks", "skills", "ai"),
+        top_k: Optional[int] = None,
+        verify_nli: bool = True,
+        already_cleaned: bool = False,
+        rewrite: Optional[bool] = None,
+        return_original: bool = False,
+    ) -> Dict[str, List[List[Dict[str, Any]]]]:
+        """
+        Runs redundant processes (sentence segmentation, classification, canonicalization, encoding) 
+        once for the batch, then matches every requested taxonomy in sequence.
+
+        Returns:
+            Dict mapping taxonomy_name -> List[List[match_dict]] aligned with `texts`.
+        """
+        n_docs = len(texts)
+        results_by_tax: Dict[str, List[List[Dict[str, Any]]]] = {
+            tax: [[] for _ in range(n_docs)] for tax in taxonomy_names
+        }
+        if n_docs == 0 or not taxonomy_names:
+            return results_by_tax
+
+        cleaned_texts = texts if already_cleaned else self._prep_chunk_cpu(texts)
+        all_data = self.get_candidates_batch(
+            cleaned_texts,
+            already_cleaned=True,
+            rewrite=rewrite
+        )
+        if not all_data:
+            return results_by_tax
+
+        raw_query_texts = [d[1] for d in all_data]
+        unique_queries, inverse_map = np.unique(raw_query_texts, return_inverse=True)
+        unique_queries_list = unique_queries.tolist()
+
+        query_embeddings = self._encode_queries(unique_queries_list)
+
+        for tax_name in taxonomy_names:
+            selected_records = self._score_and_verify_from_embeddings(
+                unique_queries=unique_queries_list,
+                query_embeddings=query_embeddings,
+                all_data=all_data,
+                inverse_map=inverse_map,
+                taxonomy_name=tax_name,
+                top_k=top_k,
+                verify_nli=verify_nli,
+            )
+            results_by_tax[tax_name] = self._postprocess_chunk_cpu(
+                num_docs=n_docs,
+                selected_records=selected_records,
+                tax_name=tax_name,
+                verify_nli=verify_nli,
+                return_original=return_original,
+            )
+
+        del query_embeddings
+        return results_by_tax
 
     def match(
         self,
