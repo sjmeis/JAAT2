@@ -12,3 +12,6 @@ transformers>=4.40
 accelerate>=0.28.0
 wtpsplit
 rank-bm25
+ctranslate2
+joblib
+scikit-learn
