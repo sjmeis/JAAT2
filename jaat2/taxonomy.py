@@ -25,7 +25,7 @@ import torch.nn.functional as F
 from sentence_transformers import SentenceTransformer
 import importlib_resources as impresources
 
-from .config import logger, GLOBAL_SETTINGS
+from .config import logger
 
 _TOKENIZE_RE = re.compile(r"\w+")
 
@@ -90,39 +90,54 @@ class GPUBM25:
         self.doc_matrix_dense = self.doc_matrix_t.to_dense().to(dtype=torch.float16)
         del self.doc_matrix_t
 
-    def query_topk(self, queries: List[str], k: int) -> torch.Tensor:
+    def query_topk(self, queries: List[str], k: int, query_batch_size: int = 512) -> torch.Tensor:
         """
-        Runs BM25 for all queries in a single matrix multiply on GPU.
+        Runs BM25 for all queries in memory-bounded batches on GPU.
         Returns tensor of indices (M, k).
         """
         M = len(queries)
         k_clamped = min(k, self.corpus_size)
         if M == 0 or self.corpus_size == 0:
             return torch.zeros((M, k_clamped), dtype=torch.long, device=self.device)
-        
-        q_rows, q_cols = [], []
-        for q_id, q_text in enumerate(queries):
-            tokens = fast_tokenize(q_text)
-            for t in set(tokens):
-                t_id = self.vocab.get(t)
-                if t_id is not None:
-                    q_rows.append(q_id)
-                    q_cols.append(t_id)
 
-        if not q_rows:
-            return torch.zeros((M, k_clamped), dtype=torch.long, device=self.device)
+        all_top_indices = []
+        col_chunk = 2048
 
-        q_indices = torch.tensor([q_rows, q_cols], dtype=torch.long)
-        q_values = torch.ones(len(q_rows), dtype=torch.float32)
+        for q_start in range(0, M, query_batch_size):
+            batch_queries = queries[q_start : q_start + query_batch_size]
+            B = len(batch_queries)
 
-        query_sparse = torch.sparse_coo_tensor(
-            q_indices, q_values, size=(M, self.vocab_size), device=self.device
-        ).coalesce()
+            q_rows, q_cols = [], []
+            for q_id, q_text in enumerate(batch_queries):
+                tokens = fast_tokenize(q_text)
+                for t in set(tokens):
+                    t_id = self.vocab.get(t)
+                    if t_id is not None:
+                        q_rows.append(q_id)
+                        q_cols.append(t_id)
 
-        scores = torch.sparse.mm(query_sparse, self.doc_matrix_dense.to(torch.float32))
+            if not q_rows:
+                all_top_indices.append(
+                    torch.zeros((B, k_clamped), dtype=torch.long, device=self.device)
+                )
+                continue
 
-        _, top_indices = torch.topk(scores, k=k_clamped, dim=1)
-        return top_indices
+            q_indices = torch.tensor([q_rows, q_cols], dtype=torch.long)
+            q_values = torch.ones(len(q_rows), dtype=torch.float32)
+            query_sparse = torch.sparse_coo_tensor(
+                q_indices, q_values, size=(B, self.vocab_size), device=self.device
+            ).coalesce()
+
+            scores = torch.empty((B, self.corpus_size), dtype=torch.float32, device=self.device)
+            for j in range(0, self.corpus_size, col_chunk):
+                j_end = min(j + col_chunk, self.corpus_size)
+                dense_slice = self.doc_matrix_dense[:, j:j_end].to(torch.float32)
+                scores[:, j:j_end] = torch.sparse.mm(query_sparse, dense_slice)
+
+            _, top_idx = torch.topk(scores, k=k_clamped, dim=1)
+            all_top_indices.append(top_idx)
+
+        return torch.cat(all_top_indices, dim=0)
 
 def _get_cache_path(
     data_source: Union[str, Path],
