@@ -4,7 +4,7 @@ build-backend = 'setuptools.build_meta'
 
 [project]
 name = "jaat2"
-version = "2.3.0"
+version = "2.3.1"
 description = "JAATv2: the new and improved Job Ad Analysis Toolkit"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "Apache-2.0"
