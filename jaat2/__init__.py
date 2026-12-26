@@ -24,11 +24,17 @@ def get_visible_len(text: str) -> int:
     return len(ansi_escape.sub('', text))
 
 class Loader:
-    def __init__(self, desc="Loading JAAT..."):
+    def __init__(self, desc="Loading JAAT2...", min_width: int = 64):
         self.desc = desc
         self.done = False
         self.thread = None
-        self.width = 64
+
+        art_lines = JAAT_ART.strip("\n").splitlines()
+        welcome_raw = f"Welcome to JAAT v{VERSION}"
+        candidates = art_lines + [welcome_raw, COPYRIGHT, DESCRIPTION]
+
+        max_content_len = max((get_visible_len(line) for line in candidates), default=0)
+        self.width = max(min_width, max_content_len + 4)
 
     def _animate(self):
         chars = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -46,9 +52,9 @@ class Loader:
             
             print(f"\n{DIM}{top_bottom}{RESET}")
             
-            for line in JAAT_ART.strip("\n").split("\n"):
-                content = line.ljust(self.width - 4)
-                print(f"{side} {CYAN}{content}{RESET} {side}")
+            for line in JAAT_ART.strip("\n").splitlines():
+                pad = (self.width - 4) - get_visible_len(line)
+                print(f"{side} {CYAN}{line}{' ' * pad}{RESET} {side}")
             
             print(f"{side}" + " " * (self.width - 2) + f"{side}")
             
