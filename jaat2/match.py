@@ -69,11 +69,6 @@ def cross_encoder_predict(
         else torch.float16
     )
 
-    tokenizer = cross_encoder.tokenizer
-    model = cross_encoder.model
-    model.eval()
-    max_len = getattr(cross_encoder, "max_length", None) or 128
-
     all_scores: List[np.ndarray] = []
     pbar = progress_bar(
         range(0, len(sorted_pairs), batch_size),
@@ -83,31 +78,20 @@ def cross_encoder_predict(
 
     for b_start in pbar:
         batch = sorted_pairs[b_start : b_start + batch_size]
-        texts_a = [p[0] for p in batch]
-        texts_b = [p[1] for p in batch]
-
-        encoded = tokenizer(
-            texts_a,
-            texts_b,
-            padding=True,
-            truncation=True,
-            max_length=max_len,
-            return_tensors="pt",
-        )
-        if use_cuda:
-            encoded = {k: v.pin_memory().to(device, non_blocking=True) for k, v in encoded.items()}
-        else:
-            encoded = {k: v.to(device) for k, v in encoded.items()}
 
         with torch.autocast(
             device_type="cuda" if use_cuda else "cpu",
             dtype=autocast_dtype,
             enabled=use_cuda,
         ):
-            logits = model(**encoded).logits.squeeze(-1)
-            probs = torch.sigmoid(logits) if isinstance(getattr(cross_encoder, "activation_fn", None), torch.nn.Sigmoid) else logits
+            batch_scores = cross_encoder.predict(
+                batch,
+                batch_size=len(batch),
+                show_progress_bar=False,
+                convert_to_numpy=True,
+            )
 
-        all_scores.append(probs.to(torch.float32).cpu().numpy())
+        all_scores.append(np.asarray(batch_scores, dtype=np.float32).reshape(-1))
 
     scores = np.concatenate(all_scores, axis=0).reshape(-1)
     unsort = np.empty_like(sort_order)
