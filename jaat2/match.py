@@ -24,6 +24,7 @@ from transformers import AutoTokenizer, AutoModelForSequenceClassification
 from sentence_transformers import SentenceTransformer, CrossEncoder
 
 from .base import get_device_settings, get_sentence_splitter, get_optimal_attn_implementation, filter_valid_sentence
+from .cache import PersistentMatchCache
 from .config import MODEL_CACHE, logger, GLOBAL_SETTINGS
 from .utils import progress_bar
 from .taxonomy import Taxonomy, load_default_taxonomy
@@ -60,15 +61,55 @@ def cross_encoder_predict(
     sort_order = np.argsort(lengths)
 
     sorted_pairs = [pairs[i] for i in sort_order]
-    scores = cross_encoder.predict(
-        sorted_pairs,
-        batch_size=batch_size,
-        show_progress_bar=show_progress_bar,
-        convert_to_numpy=True
+    device = cross_encoder.device
+    use_cuda = "cuda" in str(device)
+    autocast_dtype = (
+        torch.bfloat16
+        if (use_cuda and torch.cuda.is_bf16_supported())
+        else torch.float16
     )
 
-    scores = np.asarray(scores, dtype=np.float32).reshape(-1)
+    tokenizer = cross_encoder.tokenizer
+    model = cross_encoder.model
+    model.eval()
+    max_len = getattr(cross_encoder, "max_length", None) or 128
 
+    all_scores: List[np.ndarray] = []
+    pbar = progress_bar(
+        range(0, len(sorted_pairs), batch_size),
+        total=(len(sorted_pairs) + batch_size - 1) // batch_size,
+        desc="CE Reranking",
+    ) if show_progress_bar else range(0, len(sorted_pairs), batch_size)
+
+    for b_start in pbar:
+        batch = sorted_pairs[b_start : b_start + batch_size]
+        texts_a = [p[0] for p in batch]
+        texts_b = [p[1] for p in batch]
+
+        encoded = tokenizer(
+            texts_a,
+            texts_b,
+            padding=True,
+            truncation=True,
+            max_length=max_len,
+            return_tensors="pt",
+        )
+        if use_cuda:
+            encoded = {k: v.pin_memory().to(device, non_blocking=True) for k, v in encoded.items()}
+        else:
+            encoded = {k: v.to(device) for k, v in encoded.items()}
+
+        with torch.autocast(
+            device_type="cuda" if use_cuda else "cpu",
+            dtype=autocast_dtype,
+            enabled=use_cuda,
+        ):
+            logits = model(**encoded).logits.squeeze(-1)
+            probs = torch.sigmoid(logits) if isinstance(getattr(cross_encoder, "activation_fn", None), torch.nn.Sigmoid) else logits
+
+        all_scores.append(probs.to(torch.float32).cpu().numpy())
+
+    scores = np.concatenate(all_scores, axis=0).reshape(-1)
     unsort = np.empty_like(sort_order)
     unsort[sort_order] = np.arange(len(sort_order))
     return scores[unsort]
@@ -98,12 +139,14 @@ class Match:
         default_taxonomies: Optional[List[str]] = ("tasks", "skills", "ai", "title"),
         query_prefix: str = "",
         document_prefix: str = "",
-        initial_top_n: int = 25,
+        initial_top_n: int = 15,
         threshold: float = 0.60,
         cross_temp: float = 1.0,
         cross_shift: float = 5.0,
         rewrite: bool = True,
-        skill_pipeline_config: Optional[SkillPipelineConfig] = None
+        skill_pipeline_config: Optional[SkillPipelineConfig] = None,
+        cache_db_path: Optional[str] = None,
+        cache_read_only: bool = False
     ) -> None:
         logger.info("Initializing Match pipeline...")
         self.device, self.batch_size = get_device_settings()
@@ -169,6 +212,17 @@ class Match:
                 hf_token=self.hf_token,
             )
 
+        # Rewrite, Cross-Encoder, and NLI caches
+        self._rewrite_cache: Dict[str, List[str]] = {}
+        self._ce_cache: Dict[Tuple[str, str], List[Tuple[int, float]]] = {}
+        self._nli_cache: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+        self._max_cache_size = 500_000
+        self._disk_cache: Optional[PersistentMatchCache] = (
+            PersistentMatchCache(cache_db_path, read_only=cache_read_only)
+            if cache_db_path
+            else None
+        )
+
         logger.info("Match initialized successfully.")
 
     def _init_nli(self, nli_model_name: str) -> None:
@@ -209,9 +263,13 @@ class Match:
         inverse_map: np.ndarray,
         taxonomy_name: str,
         top_k: Optional[int] = None,
-        verify_nli: bool = False
+        verify_nli: bool = False,
+        nli_skip_threshold: float = 0.90,
     ) -> List[Dict[str, Any]]:
-        """Runs coarse retrieval (from pre-encoded query embeddings), RRF, CE rerank, cutoff, and optional NLI."""
+        """
+        Runs coarse retrieval (from pre-encoded query embeddings), RRF, CE rerank, cutoff, and optional NLI.
+        Also use cross-chunk caching for speedup.
+        """
         if taxonomy_name not in self._taxonomies:
             raise KeyError(
                 f"Taxonomy '{taxonomy_name}' is not registered. Registered: {list(self._taxonomies.keys())}"
@@ -226,139 +284,194 @@ class Match:
             else torch.float16
         )
 
-        # Coarse retrieval
-        logger.info(f"[{taxonomy_name}] Running coarse retrieval...")
-        with torch.inference_mode():
-            q_embed = query_embeddings.to(self.device, dtype=autocast_dtype)
-            k_pool = min(self.initial_top_n * 2, tax.embeddings.shape[0])
+        # Split unique queries into cached vs. uncached
+        uncached_u_indices: List[int] = []
+        cached_results_by_u: Dict[int, List[Tuple[int, float]]] = {}
+        ram_missed_u: List[int] = []
 
-            with torch.autocast(
-                device_type="cuda" if use_cuda else "cpu",
-                dtype=autocast_dtype,
-                enabled=use_cuda,
-            ):
-                sim_matrix = torch.mm(q_embed, tax.embeddings_T)
-                dense_top_scores, dense_top_indices_gpu = torch.topk(
-                    sim_matrix, k=k_pool, dim=1
-                )
-            del sim_matrix
-
-            confident_mask = dense_top_scores[:, 0] >= 0.85
-            uncertain_indices = torch.where(~confident_mask)[0].cpu().tolist()
-            fused_cand_gpu = dense_top_indices_gpu[:, : self.initial_top_n].clone()
-
-            if uncertain_indices:
-                uncertain_texts = [unique_queries[i] for i in uncertain_indices]
-                bm25_top_indices_gpu = tax.bm25.query_topk(uncertain_texts, k=k_pool)
-
-                sub_dense = dense_top_indices_gpu[uncertain_indices]
-                sub_M = len(uncertain_indices)
-
-                combined_cands = torch.cat([sub_dense, bm25_top_indices_gpu], dim=1)
-                ranks = torch.arange(1, k_pool + 1, device=self.device, dtype=torch.float32)
-                rrf_weights = 1.0 / (60.0 + ranks)
-                combined_weights = (
-                    torch.cat([rrf_weights, rrf_weights]).unsqueeze(0).expand(sub_M, -1)
-                )
-
-                fused_scores = torch.zeros(
-                    (sub_M, len(tax.codes_arr)), device=self.device, dtype=torch.float32
-                )
-                fused_scores.scatter_add_(1, combined_cands, combined_weights)
-                _, sub_fused = torch.topk(fused_scores, k=self.initial_top_n, dim=1)
-
-                fused_cand_gpu[uncertain_indices] = sub_fused
-                del fused_scores, bm25_top_indices_gpu, combined_cands, combined_weights
-
-            dense_top_scores_cpu = (
-                dense_top_scores[:, : self.initial_top_n].to(torch.float32).cpu().numpy()
-            )
-            dense_top_indices_cpu = (
-                dense_top_indices_gpu[:, : self.initial_top_n].cpu().numpy()
-            )
-            del dense_top_scores, dense_top_indices_gpu
-
-        fused_cand_unique = fused_cand_gpu.cpu().numpy()
-        del fused_cand_gpu
-
-        # Prune low-confidence dense matches to save CE runtime
-        K = self.initial_top_n
-        MIN_KEEP_TOP_N = min(10, K)
-        DENSE_SCORE_FLOOR = 0.40
-
-        ce_pairs: List[Tuple[str, str]] = []
-        surviving_coords: List[Tuple[int, int]] = []
-
-        for u_i in range(U):
-            conditioned_q = condition_query(unique_queries[u_i])
-            for rank_pos in range(K):
-                c_idx = fused_cand_unique[u_i, rank_pos]
-                dense_matches = np.where(dense_top_indices_cpu[u_i] == c_idx)[0]
-                bi_score = (
-                    float(dense_top_scores_cpu[u_i, dense_matches[0]])
-                    if len(dense_matches) > 0
-                    else 0.0
-                )
-
-                if rank_pos < MIN_KEEP_TOP_N or bi_score >= DENSE_SCORE_FLOOR:
-                    ce_pairs.append((conditioned_q, tax.ce_targets[c_idx]))
-                    surviving_coords.append((u_i, rank_pos))
-
-        # Cross-Encoder Rerank
-        logger.info(f"[{taxonomy_name}] Re-ranking {len(ce_pairs)} pairs...")
-        raw_ce_preds = cross_encoder_predict(
-            self.cross_encoder,
-            ce_pairs,
-            batch_size=512,
-            show_progress_bar=GLOBAL_SETTINGS.get("show_progress", True),
-        )
-        raw_arr = np.asarray(raw_ce_preds, dtype=np.float32)
-
-        is_already_prob = isinstance(
-            getattr(self.cross_encoder, "activation_fn", None), torch.nn.Sigmoid
-        )
-        if is_already_prob:
-            if abs(self.cross_temp - 1.0) > 1e-3 or abs(self.cross_shift) > 1e-3:
-                eps = 1e-7
-                clipped = np.clip(raw_arr, eps, 1.0 - eps)
-                logits = np.log(clipped / (1.0 - clipped))
-                scaled_scores = 1.0 / (
-                    1.0 + np.exp(-(logits - self.cross_shift) / max(self.cross_temp, 1e-3))
-                )
+        # Check RAM cache
+        for u_i, q_str in enumerate(unique_queries):
+            cached = self._ce_cache.get((taxonomy_name, q_str))
+            if cached is not None:
+                cached_results_by_u[u_i] = cached
             else:
-                scaled_scores = raw_arr
+                ram_missed_u.append(u_i)
+
+        # Check disk cache
+        if ram_missed_u and self._disk_cache is not None:
+            missed_strs = [unique_queries[u_i] for u_i in ram_missed_u]
+            disk_hits = self._disk_cache.get_ce(taxonomy_name, missed_strs)
+            for u_i in ram_missed_u:
+                q_str = unique_queries[u_i]
+                hit = disk_hits.get(q_str)
+                if hit is not None:
+                    cached_results_by_u[u_i] = hit
+                    if len(self._ce_cache) < self._max_cache_size:
+                        self._ce_cache[(taxonomy_name, q_str)] = hit
+                else:
+                    uncached_u_indices.append(u_i)
         else:
-            scaled_scores = 1.0 / (
-                1.0 + np.exp(-(raw_arr - self.cross_shift) / max(self.cross_temp, 1e-3))
+            uncached_u_indices = ram_missed_u
+
+        # Only run retrieval + CE on uncached queries
+        if uncached_u_indices:
+            uncached_queries = [unique_queries[i] for i in uncached_u_indices]
+            U_new = len(uncached_u_indices)
+
+            logger.info(
+                f"[{taxonomy_name}] Retrieval/CE: {U_new} uncached | "
+                f"{U - U_new} cache hits"
             )
 
-        unique_query_cand_scores = np.zeros((U, K), dtype=np.float32)
-        for (u_i, rank_pos), score in zip(surviving_coords, scaled_scores):
-            unique_query_cand_scores[u_i, rank_pos] = score
+            # Coarse retrieval
+            logger.info(f"[{taxonomy_name}] Running coarse retrieval...")
+            with torch.inference_mode():
+                idx_tensor = torch.tensor(uncached_u_indices, dtype=torch.long, device=query_embeddings.device)
+                q_embed = query_embeddings.index_select(0, idx_tensor).to(self.device, dtype=autocast_dtype)
+                k_pool = min(self.initial_top_n * 2, tax.embeddings.shape[0])
+
+                with torch.autocast(
+                    device_type="cuda" if use_cuda else "cpu",
+                    dtype=autocast_dtype,
+                    enabled=use_cuda,
+                ):
+                    sim_matrix = torch.mm(q_embed, tax.embeddings_T)
+                    dense_top_scores, dense_top_indices_gpu = torch.topk(
+                        sim_matrix, k=k_pool, dim=1
+                    )
+                del sim_matrix
+
+                confident_mask = dense_top_scores[:, 0] >= 0.85
+                uncertain_indices = torch.where(~confident_mask)[0].cpu().tolist()
+                fused_cand_gpu = dense_top_indices_gpu[:, : self.initial_top_n].clone()
+
+                if uncertain_indices:
+                    uncertain_texts = [uncached_queries[i] for i in uncertain_indices]
+                    bm25_top_indices_gpu = tax.bm25.query_topk(uncertain_texts, k=k_pool)
+
+                    sub_dense = dense_top_indices_gpu[uncertain_indices]
+                    sub_M = len(uncertain_indices)
+
+                    combined_cands = torch.cat([sub_dense, bm25_top_indices_gpu], dim=1)
+                    ranks = torch.arange(1, k_pool + 1, device=self.device, dtype=torch.float32)
+                    rrf_weights = 1.0 / (60.0 + ranks)
+                    combined_weights = (
+                        torch.cat([rrf_weights, rrf_weights]).unsqueeze(0).expand(sub_M, -1)
+                    )
+
+                    fused_scores = torch.zeros(
+                        (sub_M, len(tax.codes_arr)), device=self.device, dtype=torch.float32
+                    )
+                    fused_scores.scatter_add_(1, combined_cands, combined_weights)
+                    _, sub_fused = torch.topk(fused_scores, k=self.initial_top_n, dim=1)
+
+                    fused_cand_gpu[uncertain_indices] = sub_fused
+                    del fused_scores, bm25_top_indices_gpu, combined_cands, combined_weights
+
+                dense_top_scores_cpu = (
+                    dense_top_scores[:, : self.initial_top_n].to(torch.float32).cpu().numpy()
+                )
+                dense_top_indices_cpu = (
+                    dense_top_indices_gpu[:, : self.initial_top_n].cpu().numpy()
+                )
+                del dense_top_scores, dense_top_indices_gpu
+
+            fused_cand_unique = fused_cand_gpu.cpu().numpy()
+            del fused_cand_gpu
+
+            # Prune low-confidence dense matches to save CE runtime
+            K = self.initial_top_n
+            MIN_KEEP_TOP_N = min(5, K)
+            DENSE_SCORE_FLOOR = 0.50
+
+            ce_pairs: List[Tuple[str, str]] = []
+            surviving_coords: List[Tuple[int, int]] = []
+
+            for local_i in range(U_new):
+                conditioned_q = condition_query(uncached_queries[local_i])
+                dense_lookup = {
+                    int(c): float(s)
+                    for c, s in zip(dense_top_indices_cpu[local_i], dense_top_scores_cpu[local_i])
+                }
+                for rank_pos in range(K):
+                    c_idx = int(fused_cand_unique[local_i, rank_pos])
+                    bi_score = dense_lookup.get(c_idx, 0.0)
+                    if rank_pos < MIN_KEEP_TOP_N or bi_score >= DENSE_SCORE_FLOOR:
+                        ce_pairs.append((conditioned_q, tax.ce_targets[c_idx]))
+                        surviving_coords.append((local_i, rank_pos))
+
+            # Cross-Encoder Rerank
+            logger.info(f"[{taxonomy_name}] Re-ranking {len(ce_pairs)} pairs...")
+            raw_ce_preds = cross_encoder_predict(
+                self.cross_encoder,
+                ce_pairs,
+                batch_size=1024,
+                show_progress_bar=GLOBAL_SETTINGS.get("show_progress", True)
+            )
+            raw_arr = np.asarray(raw_ce_preds, dtype=np.float32)
+
+            is_already_prob = isinstance(
+                getattr(self.cross_encoder, "activation_fn", None), torch.nn.Sigmoid
+            )
+            if is_already_prob:
+                if abs(self.cross_temp - 1.0) > 1e-3 or abs(self.cross_shift) > 1e-3:
+                    eps = 1e-7
+                    clipped = np.clip(raw_arr, eps, 1.0 - eps)
+                    logits = np.log(clipped / (1.0 - clipped))
+                    scaled_scores = 1.0 / (
+                        1.0 + np.exp(-(logits - self.cross_shift) / max(self.cross_temp, 1e-3))
+                    )
+                else:
+                    scaled_scores = raw_arr
+            else:
+                scaled_scores = 1.0 / (
+                    1.0 + np.exp(-(raw_arr - self.cross_shift) / max(self.cross_temp, 1e-3))
+                )
+
+            new_query_cand_scores = np.zeros((U_new, K), dtype=np.float32)
+            for (local_i, rank_pos), score in zip(surviving_coords, scaled_scores):
+                new_query_cand_scores[local_i, rank_pos] = score
+
+            new_disk_ce: Dict[str, List[Tuple[int, float]]] = {}
+            for local_i, u_i in enumerate(uncached_u_indices):
+                scores_row = new_query_cand_scores[local_i]
+                cands_row = fused_cand_unique[local_i]
+                sort_order = np.argsort(-scores_row)
+
+                kept: List[Tuple[int, float]] = []
+                for idx in sort_order:
+                    sc = float(scores_row[idx])
+                    if sc < self.threshold:
+                        break
+                    kept.append((int(cands_row[idx]), sc))
+
+                q_str = unique_queries[u_i]
+                cached_results_by_u[u_i] = kept
+                new_disk_ce[q_str] = kept
+                if len(self._ce_cache) < self._max_cache_size:
+                    self._ce_cache[(taxonomy_name, q_str)] = kept
+
+            if self._disk_cache is not None and new_disk_ce:
+                self._disk_cache.put_ce(taxonomy_name, new_disk_ce)
+        else:
+            logger.info(f"[{taxonomy_name}] Retrieval/CE: 100% cache hit ({U} queries)")
 
         # Apply cutoff
         selected_records: List[Dict[str, Any]] = []
         for i, (d_idx, q_sent) in enumerate(all_data):
-            u_idx = inverse_map[i]
-            scores_row = unique_query_cand_scores[u_idx]
-            cands_row = fused_cand_unique[u_idx]
+            u_idx = int(inverse_map[i])
+            sorted_pairs = cached_results_by_u[u_idx]
+            if not sorted_pairs:
+                continue
 
-            sort_order = np.argsort(-scores_row)
-            sorted_scores = scores_row[sort_order]
-            sorted_cands = cands_row[sort_order]
-
+            sorted_scores = [sc for _, sc in sorted_pairs]
             cutoff = (
-                min(top_k, K)
+                min(top_k, len(sorted_pairs))
                 if top_k is not None
-                else self._find_adaptive_elbow(sorted_scores.tolist())
+                else self._find_adaptive_elbow(sorted_scores)
             )
 
-            for rank_idx in range(cutoff):
-                sc = sorted_scores[rank_idx]
-                if sc < self.threshold:
-                    break
-
-                c_idx = sorted_cands[rank_idx]
+            for c_idx, sc in sorted_pairs[:cutoff]:
                 selected_records.append(
                     {
                         "orig_doc_idx": d_idx,
@@ -366,22 +479,38 @@ class Match:
                         "tax_idx": c_idx,
                         "code": tax.codes_arr[c_idx],
                         "text": tax.texts_arr[c_idx],
-                        "score": float(sc),
-                        "nli_data": None,
+                        "score": sc,
+                        "nli_data": None
                     }
                 )
 
         # Optional NLI verification
         if verify_nli and self.nli_model and selected_records:
-            nli_scores = self._score_nli_entailment(
-                selected_records,
-                tax=tax,
-                batch_size=1024,
-                min_entail_prob=0.40,
-                max_contradiction_prob=0.20,
-            )
-            for r, n_data in zip(selected_records, nli_scores):
-                r["nli_data"] = n_data
+            records_to_verify: List[Dict[str, Any]] = []
+            verify_indices: List[int] = []
+            for idx, r in enumerate(selected_records):
+                if r["score"] >= nli_skip_threshold:
+                    r["nli_data"] = {
+                        "entailment_prob": 1.0,
+                        "neutral_prob": 0.0,
+                        "contradiction_prob": 0.0,
+                        "margin": 1.0,
+                        "verified": True,
+                    }
+                else:
+                    records_to_verify.append(r)
+                    verify_indices.append(idx)
+
+            if records_to_verify:
+                nli_scores = self._score_nli_entailment(
+                    records_to_verify,
+                    tax=tax,
+                    batch_size=1024,
+                    min_entail_prob=0.40,
+                    max_contradiction_prob=0.20,
+                )
+                for idx, n_data in zip(verify_indices, nli_scores):
+                    selected_records[idx]["nli_data"] = n_data
 
         return selected_records
 
@@ -581,22 +710,56 @@ class Match:
         if not filtered or not use_rewrite:
             return filtered
 
-        if self.skill_pipeline is None:
-            self.skill_pipeline = SkillPipeline(
-                config=self.skill_pipeline_config,
-                device=self.device,
-                hf_token=self.hf_token,
-            )
-
         unique_filtered = list(dict.fromkeys(sent for _, sent in filtered))
-        pipeline_results = self.skill_pipeline.process_batch(
-            unique_filtered,
-            show_progress=GLOBAL_SETTINGS.get("show_progress", False),
-        )
-        raw_to_norms = {
-            orig: res.normalized_skills
-            for orig, res in zip(unique_filtered, pipeline_results)
-        }
+        raw_to_norms: Dict[str, List[str]] = {}
+        missed_ram: List[str] = []
+
+        for s in unique_filtered:
+            cached = self._rewrite_cache.get(s)
+            if cached is not None:
+                raw_to_norms[s] = cached
+            else:
+                missed_ram.append(s)
+
+        if missed_ram and self._disk_cache is not None:
+            disk_hits = self._disk_cache.get_rewrites(missed_ram)
+            if disk_hits:
+                raw_to_norms.update(disk_hits)
+                for k, v in disk_hits.items():
+                    if len(self._rewrite_cache) < self._max_cache_size:
+                        self._rewrite_cache[k] = v
+            missed_gpu = [s for s in missed_ram if s not in disk_hits]
+        else:
+            missed_gpu = missed_ram
+
+        if missed_gpu:
+            if self.skill_pipeline is None:
+                self.skill_pipeline = SkillPipeline(
+                    config=self.skill_pipeline_config,
+                    device=self.device,
+                    hf_token=self.hf_token
+                )
+
+            logger.info(
+                f"[Rewrite] {len(missed_gpu)} uncached | "
+                f"{len(unique_filtered) - len(missed_gpu)} cache hits"
+            )
+            pipeline_results = self.skill_pipeline.process_batch(
+                missed_gpu,
+                show_progress=GLOBAL_SETTINGS.get("show_progress", False),
+            )
+            new_rewrites: Dict[str, List[str]] = {
+                orig: res.normalized_skills
+                for orig, res in zip(missed_gpu, pipeline_results)
+            }
+            raw_to_norms.update(new_rewrites)
+            for k, v in new_rewrites.items():
+                if len(self._rewrite_cache) < self._max_cache_size:
+                    self._rewrite_cache[k] = v
+            if self._disk_cache is not None:
+                self._disk_cache.put_rewrites(new_rewrites)
+        else:
+            logger.info(f"[Rewrite] 100% cache hit ({len(unique_filtered)} sentences)")
 
         # Keep both original statement and all distinct normalized atomic skills per doc
         expanded: List[Tuple[int, str]] = []
@@ -630,20 +793,58 @@ class Match:
         if not pairs or not self.nli_model:
             return []
 
+        results: List[Optional[Dict[str, Any]]] = [None] * len(pairs)
+        ram_missed_positions: List[int] = []
+
+        # Check RAM cache
+        for pos, p in enumerate(pairs):
+            premise = p["query_sent"]
+            t_idx = int(p["tax_idx"])
+            cached = self._nli_cache.get((tax.name, premise, t_idx))
+            if cached is not None:
+                results[pos] = cached
+            else:
+                ram_missed_positions.append(pos)
+
+        # Check disk cache
+        disk_hits: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        if ram_missed_positions and self._disk_cache is not None:
+            wanted_keys = [
+                (pairs[pos]["query_sent"], int(pairs[pos]["tax_idx"]))
+                for pos in ram_missed_positions
+            ]
+            disk_hits = self._disk_cache.get_nli(tax.name, wanted_keys)
+
+        uncached_positions: List[int] = []
         unique_pairs, inverse_indices = [], []
         pair_to_idx = {}
-        for p in pairs:
-            premise = p["query_sent"]
-            hypothesis = tax.nli_hypotheses[int(p["tax_idx"])]
-            pair = (premise, hypothesis)
 
+        for pos in ram_missed_positions:
+            p = pairs[pos]
+            premise = p["query_sent"]
+            t_idx = int(p["tax_idx"])
+            cache_key = (tax.name, premise, t_idx)
+
+            hit = disk_hits.get((premise, t_idx))
+            if hit is not None:
+                results[pos] = hit
+                if len(self._nli_cache) < self._max_cache_size:
+                    self._nli_cache[cache_key] = hit
+                continue
+
+            hypothesis = tax.nli_hypotheses[t_idx]
+            pair = (premise, hypothesis)
             if pair not in pair_to_idx:
                 pair_to_idx[pair] = len(unique_pairs)
-                unique_pairs.append(pair)
+                unique_pairs.append((pair, cache_key))
             inverse_indices.append(pair_to_idx[pair])
+            uncached_positions.append(pos)
 
-        premises = [p for p, _ in unique_pairs]
-        hypotheses = [h for _, h in unique_pairs]
+        if not uncached_positions:
+            return results
+
+        premises = [item[0][0] for item in unique_pairs]
+        hypotheses = [item[0][1] for item in unique_pairs]
         num_unique = len(unique_pairs)
 
         lengths = [len(p) + len(h) for p, h in zip(premises, hypotheses)]
@@ -708,7 +909,19 @@ class Match:
                     "verified": is_verified
                 }
 
-        return [unique_results[idx] for idx in inverse_indices]
+        new_disk_nli: Dict[Tuple[str, int], Dict[str, Any]] = {}
+        for (_, cache_key), res in zip(unique_pairs, unique_results):
+            if len(self._nli_cache) < self._max_cache_size:
+                self._nli_cache[cache_key] = res
+            new_disk_nli[(cache_key[1], cache_key[2])] = res
+
+        if self._disk_cache is not None and new_disk_nli:
+            self._disk_cache.put_nli(tax.name, new_disk_nli)
+
+        for pos, u_idx in zip(uncached_positions, inverse_indices):
+            results[pos] = unique_results[u_idx]
+
+        return results
 
     @staticmethod
     def _find_adaptive_elbow(
